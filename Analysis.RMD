@@ -1,0 +1,236 @@
+
+# 1. Configuration & Dependencies
+# ==========================================
+# Load all required packages at the start
+library(readr)
+library(dplyr)
+library(stringr)
+library(broom)
+library(tidyverse)
+library(ggplot2)
+library(tidyr)
+library(forestplot)
+
+# DATA PATHS: Update these local paths to run the script
+# It is recommended to keep data in a /data folder within your project directory
+paths <- list(
+  denom   = "/Users/vivekkumar/Downloads/2023PE2022CO/VS2022LINK.Public.USDENPUB_add_Seq_for2022Cohort_r2024_11_20",
+  num2022 = "/Users/vivekkumar/Downloads/2023PE2022CO/VS2022LINK.Public.USNUMPUB_R2024_08_07",
+  num2023 = "/Users/vivekkumar/Downloads/2023PE2022CO/VS2023LINK.Public.USNUMPUB_R2024_11_27"
+)
+
+# 2. Data Loading & Layout Definition
+# ==========================================
+
+# Define position layout for Denominator (Births)
+pos_denom <- fwf_positions(
+  start = c(75, 120, 124, 171, 224, 269, 313, 314, 315, 316, 454, 475, 490, 512, 365, 372),
+  end   = c(76, 120, 124, 172, 225, 269, 313, 314, 315, 316, 454, 475, 491, 515, 371, 375),
+  col_names = c(
+    "MAGER", "DMAR", "MEDUC", "PRIORLIVE", "PRECARE", "CIG_REC", "RF_PDIAB", "RF_GDIAB", 
+    "RF_PHYPE", "RF_GHYPE", "DPLURAL", "SEX", "COMBGEST", "BRTHWGT", "CO_SEQNUM", "CO_YOD"
+  )
+)
+
+# Define position layout for Numerator (Deaths)
+pos_num <- fwf_positions(
+  start = c(365, 372, 1356),
+  end   = c(371, 375, 1358),
+  col_names = c("CO_SEQNUM", "CO_YOD", "AGEDX")
+)
+
+# Define column types to save memory/speed
+col_types_denom <- cols(
+  .default = col_skip(),
+  MAGER = col_integer(), DMAR = col_integer(), MEDUC = col_integer(), PRIORLIVE = col_integer(),
+  PRECARE = col_integer(), DPLURAL = col_integer(), COMBGEST = col_integer(),
+  BRTHWGT = col_integer(),
+  CIG_REC = col_character(), RF_PDIAB = col_character(), RF_GDIAB = col_character(),
+  RF_PHYPE = col_character(), RF_GHYPE = col_character(), SEX = col_character(),
+  CO_SEQNUM = col_character(), CO_YOD = col_character()
+)
+
+col_types_num <- cols(
+  .default = col_skip(),
+  CO_SEQNUM = col_character(), CO_YOD = col_character(), AGEDX = col_integer()
+)
+
+# Read and prepare data files
+denom <- read_fwf(file = paths$denom, col_positions = pos_denom, col_types = col_types_denom, progress = TRUE) %>%
+  mutate(link_id = paste0(CO_SEQNUM, CO_YOD))
+
+num22 <- read_fwf(paths$num2022, col_positions = pos_num, col_types = col_types_num)
+num23 <- read_fwf(paths$num2023, col_positions = pos_num, col_types = col_types_num)
+
+numer <- bind_rows(num22, num23) %>%
+  mutate(link_id = paste0(CO_SEQNUM, CO_YOD)) %>%
+  select(link_id, AGEDX) 
+
+# 3. Data Processing & Cohort Creation
+# ==========================================
+
+cohort_final <- denom %>%
+  left_join(numer, by = "link_id") %>%
+  mutate(
+    # Outcomes
+    LBW = ifelse(!is.na(BRTHWGT) & BRTHWGT < 2500, 1L, 0L),
+    infant_death = case_when(
+      !is.na(AGEDX) & AGEDX >= 0 & AGEDX <= 365 ~ 1L,
+      TRUE ~ 0L
+    ),
+    
+    # Exposure Recoding
+    MEDUC_CAT = case_when(
+      MEDUC < 9           ~ "Less than HS",
+      MEDUC == 9          ~ "HS Graduate",
+      MEDUC %in% 10:12    ~ "Some College",
+      MEDUC %in% 13:15    ~ "College+",
+      TRUE                ~ NA_character_ 
+    ) %>% factor(levels = c("College+", "Less than HS", "HS Graduate", "Some College")),
+
+    MARITAL_CAT = case_when(
+      DMAR == 1           ~ "Married",
+      DMAR == 2           ~ "Unmarried",
+      TRUE                ~ NA_character_ 
+    ) %>% factor(levels = c("Married", "Unmarried")),
+
+    PRECARE_CAT = case_when(
+      PRECARE %in% 1:3    ~ "1st Trimester",
+      PRECARE %in% 4:9    ~ "2nd/3rd Trimester",
+      PRECARE == 10       ~ "No Care",
+      TRUE                ~ NA_character_ 
+    ) %>% factor(levels = c("1st Trimester", "2nd/3rd Trimester", "No Care")),
+
+    PLURALITY_CAT = case_when(
+      DPLURAL == 1        ~ "Singleton",
+      DPLURAL == 2        ~ "Twin",
+      DPLURAL >= 3        ~ "Triplet+",
+      TRUE                ~ NA_character_
+    ) %>% factor(levels = c("Singleton", "Twin", "Triplet+")),
+
+    PRETERM_CAT = case_when(
+      COMBGEST < 37       ~ "Preterm (<37wks)",
+      COMBGEST >= 37      ~ "Term (>=37wks)",
+      TRUE                ~ NA_character_ 
+    ) %>% factor(levels = c("Term (>=37wks)", "Preterm (<37wks)")),
+
+    PARITY_CAT = case_when(
+      PRIORLIVE == 0      ~ "Parity 0",
+      PRIORLIVE %in% 1:2  ~ "Parity 1-2",
+      PRIORLIVE >= 3      ~ "Parity 3+",
+      TRUE                ~ NA_character_ 
+    ) %>% factor(levels = c("Parity 0", "Parity 1-2", "Parity 3+"))
+  ) %>%
+  filter(!is.na(MEDUC) & !is.na(DMAR) & !is.na(BRTHWGT) & !is.na(COMBGEST))
+
+# 4. Statistical Modeling
+# ==========================================
+
+# Model 1: Predicting LBW
+formula_model1 <- LBW ~ MEDUC_CAT + MARITAL_CAT + PRECARE_CAT + PLURALITY_CAT + PRETERM_CAT + PARITY_CAT
+model1_lbw <- glm(formula_model1, data = cohort_final, family = binomial(link = "logit"))
+
+cat("\n--- MODEL 1: Predicting Low Birth Weight (LBW) ---\n")
+model1_output <- tidy(model1_lbw, conf.int = TRUE, exponentiate = TRUE)
+print(model1_output)
+
+# Model 2: Predicting Infant Mortality
+formula_model2 <- infant_death ~ LBW + MEDUC_CAT + MARITAL_CAT + PRECARE_CAT + PLURALITY_CAT + PRETERM_CAT + PARITY_CAT
+model2_mortality <- glm(formula_model2, data = cohort_final, family = binomial(link = "logit"))
+
+cat("\n--- MODEL 2: Predicting Infant Mortality ---\n")
+model2_output <- tidy(model2_mortality, conf.int = TRUE, exponentiate = TRUE)
+print(model2_output)
+
+# 5. Descriptive Statistics
+# ==========================================
+
+calculate_desc_stats <- function(data, variable_col) {
+  data %>%
+    filter(!is.na({{ variable_col }})) %>%
+    group_by(Characteristic = {{ variable_col }}) %>%
+    summarise(
+      N = n(),
+      Low_Birth_Weight_Pct = round(mean(LBW) * 100, 2),
+      Infant_Deaths_Rate = round(mean(infant_death) * 1000, 2)
+    ) %>%
+    ungroup() %>%
+    mutate(
+      Total_Pct = round((N / sum(N)) * 100, 2),
+      Group = deparse(substitute(variable_col))
+    ) %>%
+    select(Group, Characteristic, Total_Pct, Low_Birth_Weight_Pct, Infant_Deaths_Rate)
+}
+
+final_descriptive_table <- bind_rows(
+  calculate_desc_stats(cohort_final, MEDUC_CAT),
+  calculate_desc_stats(cohort_final, MARITAL_CAT),
+  calculate_desc_stats(cohort_final, PRECARE_CAT),
+  calculate_desc_stats(cohort_final, PLURALITY_CAT),
+  calculate_desc_stats(cohort_final, PRETERM_CAT),
+  calculate_desc_stats(cohort_final, PARITY_CAT)
+)
+
+# 6. Data Visualization
+# ==========================================
+
+# Visual 1: Infant Death Rate by Predictors
+predictor_labels <- c(MEDUC_CAT = "Maternal Education", MARITAL_CAT = "Marital Status", PRECARE_CAT = "Prenatal Care Initiation")
+
+mortality_data <- cohort_final %>%
+  pivot_longer(cols = c(MEDUC_CAT, MARITAL_CAT, PRECARE_CAT), names_to = "Predictor_Group", values_to = "Category") %>%
+  filter(!is.na(Category)) %>%
+  group_by(Predictor_Group, Category) %>%
+  summarise(Infant_Death_Rate = mean(infant_death) * 1000, .groups = 'drop')
+
+ggplot(mortality_data, aes(x = Category, y = Infant_Death_Rate)) +
+  geom_bar(stat = "identity", aes(fill = Category)) +
+  facet_wrap(~ Predictor_Group, scales = "free_x", labeller = labeller(Predictor_Group = predictor_labels)) +
+  scale_fill_manual(values = c("Married" = "blue3", "Unmarried" = "steelblue1", "Less than HS" = "blue3", "HS Graduate" = "steelblue1", "1st Trimester" = "blue3", "2nd/3rd Trimester" = "skyblue", "No Care" = "steelblue1")) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none") +
+  labs(title = "Unadjusted Infant Death Rate by Key Maternal Predictors", y = "Infant Death Rate (per 1,000)")
+
+# Visual 2: LBW Prevalence
+lbw_prevalence_data <- cohort_final %>%
+  filter(!is.na(PLURALITY_CAT) & !is.na(PRETERM_CAT)) %>%
+  group_by(PLURALITY_CAT, PRETERM_CAT) %>%
+  summarise(LBW_Percent = mean(LBW) * 100, Normal_BW_Percent = 100 - LBW_Percent, .groups = 'drop') %>%
+  pivot_longer(cols = c(LBW_Percent, Normal_BW_Percent), names_to = "Birth_Weight_Status", values_to = "Percent")
+
+ggplot(lbw_prevalence_data, aes(x = PLURALITY_CAT, y = Percent, fill = Birth_Weight_Status)) +
+  geom_bar(stat = "identity") +
+  facet_wrap(~ PRETERM_CAT) +
+  scale_fill_manual(values = c("LBW_Percent" = "blue3", "Normal_BW_Percent" = "steelblue1")) +
+  theme_bw() + 
+  theme(legend.position = 'bottom') +
+  labs(title = "Low Birth Weight Prevalence by Plurality and Gestational Age")
+
+# Visual 3: Model 1 Forest Plot
+# (Requires the prepare_forest_data function defined in your script)
+prepare_forest_data <- function(model_output, title) {
+  model_output %>%
+    filter(term != "(Intercept)") %>%
+    mutate(
+      Term = case_when(
+        str_detect(term, "MEDUC") ~ paste("Education:", str_remove(term, "MEDUC_CAT")),
+        str_detect(term, "MARITAL") ~ paste("Marital Status:", str_remove(term, "MARITAL_CAT")),
+        str_detect(term, "PRECARE") ~ paste("Prenatal Care:", str_remove(term, "PRECARE_CAT")),
+        str_detect(term, "PLURALITY") ~ paste("Plurality:", str_remove(term, "PLURALITY_CAT")),
+        str_detect(term, "PRETERM") ~ paste("Gest. Age:", str_remove(term, "PRETERM_CAT")),
+        str_detect(term, "PARITY") ~ paste("Parity:", str_remove(term, "PARITY_CAT")),
+        term == "LBW" ~ "Low Birth Weight (LBW)",
+        TRUE ~ term
+      ),
+      Model = title
+    )
+}
+
+forest_data_m1 <- prepare_forest_data(model1_output, "Model 1: Predictors of LBW")
+
+ggplot(forest_data_m1, aes(x = estimate, y = Term, xmin = conf.low, xmax = conf.high)) +
+  geom_pointrange(size = 0.5) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "red") +
+  scale_x_log10(limits = c(0.01, 200)) + 
+  theme_bw() +
+  labs(title = "Adjusted Odds Ratios for Low Birth Weight (Model 1)", x = "aOR [Log Scale]")
